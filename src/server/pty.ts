@@ -32,6 +32,52 @@ const enum P {
   StrEsc,
 }
 
+const EMPTY_BYTES = new Uint8Array(0);
+
+/** True if `buf.subarray(start)` is a valid incomplete prefix of a multi-byte UTF-8 sequence (WHATWG rules). */
+function isIncompleteUtf8Prefix(buf: Uint8Array, start: number): boolean {
+  const b0 = buf[start]!;
+  const avail = buf.length - start;
+  if (b0 >= 0xc2 && b0 <= 0xdf) return avail < 2;
+  if (b0 >= 0xe0 && b0 <= 0xef) {
+    if (avail >= 3) return false;
+    if (avail === 2) {
+      const b1 = buf[start + 1]!;
+      if (b0 === 0xe0) return b1 >= 0xa0 && b1 <= 0xbf;
+      if (b0 === 0xed) return b1 >= 0x80 && b1 <= 0x9f;
+      return b1 >= 0x80 && b1 <= 0xbf;
+    }
+    return true;
+  }
+  if (b0 >= 0xf0 && b0 <= 0xf4) {
+    if (avail >= 4) return false;
+    if (avail >= 2) {
+      const b1 = buf[start + 1]!;
+      if (b0 === 0xf0 && (b1 < 0x90 || b1 > 0xbf)) return false;
+      if (b0 === 0xf4 && (b1 < 0x80 || b1 > 0x8f)) return false;
+      if (b0 > 0xf0 && b0 < 0xf4 && (b1 < 0x80 || b1 > 0xbf)) return false;
+    }
+    if (avail === 3) {
+      const b2 = buf[start + 2]!;
+      return b2 >= 0x80 && b2 <= 0xbf;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Length of the leading complete UTF-8 prefix of `buf`; trailing 0..3 incomplete bytes remain after it. */
+function completeUtf8Len(buf: Uint8Array): number {
+  const maxBack = Math.min(3, buf.length);
+  for (let back = 1; back <= maxBack; back++) {
+    const pos = buf.length - back;
+    const b = buf[pos]!;
+    if (b < 0x80) return buf.length;
+    if (b >= 0xc0) return isIncompleteUtf8Prefix(buf, pos) ? pos : buf.length;
+  }
+  return buf.length;
+}
+
 /** A ModeTracker's state at one point of the stream (stored with each replay chunk). */
 export interface TrackerState {
   modes: [number, boolean][];
@@ -41,6 +87,7 @@ export interface TrackerState {
   params: number[];
   cur: number;
   sub: boolean;
+  utf8: number[];
 }
 
 /**
@@ -59,7 +106,9 @@ export class ModeTracker {
   private params: number[] = [];
   private cur = -1;
   private sub = false;
-  private dec = new TextDecoder("utf-8");
+  private pendingUtf8: Uint8Array = EMPTY_BYTES;
+  private groundSnap: TrackerState | null = null;
+  private dec = new TextDecoder("utf-8", { ignoreBOM: true });
 
   static from(s: TrackerState): ModeTracker {
     const t = new ModeTracker();
@@ -70,16 +119,120 @@ export class ModeTracker {
     t.params = [...s.params];
     t.cur = s.cur;
     t.sub = s.sub;
+    t.pendingUtf8 = s.utf8.length ? new Uint8Array(s.utf8) : EMPTY_BYTES;
     return t;
   }
 
   state(): TrackerState {
-    return { modes: [...this.modes], st: this.st, prefix: this.prefix, inter: this.inter, params: [...this.params], cur: this.cur, sub: this.sub };
+    if (this.st === P.Ground && this.pendingUtf8.length === 0) {
+      return (this.groundSnap ??= {
+        modes: [...this.modes],
+        st: P.Ground,
+        prefix: "",
+        inter: "",
+        params: [],
+        cur: -1,
+        sub: false,
+        utf8: [],
+      });
+    }
+    return {
+      modes: [...this.modes],
+      st: this.st,
+      prefix: this.prefix,
+      inter: this.inter,
+      params: [...this.params],
+      cur: this.cur,
+      sub: this.sub,
+      utf8: [...this.pendingUtf8],
+    };
+  }
+
+  /** True when the parser is in Ground state (not inside an unfinished escape, CSI, OSC or DCS/APC string). */
+  get inGround(): boolean {
+    return this.st === P.Ground;
+  }
+
+  get hasPendingUtf8(): boolean {
+    return this.pendingUtf8.length > 0;
+  }
+
+  /**
+   * Bytes that put a fresh client (currently in Ground) into the same parser & UTF-8 state as this
+   * tracker, used when a trimmed replay consumed every retained chunk while a sequence is still open.
+   */
+  stateRestoreBytes(): Uint8Array {
+    let suffix = "";
+    switch (this.st) {
+      case P.Ground:
+        break;
+      case P.Esc:
+        suffix = "\x1b";
+        break;
+      case P.EscInter:
+        suffix = "\x1b ";
+        break;
+      case P.Csi:
+        if (
+          this.prefix === "?" ||
+          (this.prefix === "" && this.inter === "!") ||
+          (this.prefix === "" && this.inter === "" && !this.params.length && this.cur < 0 && !this.sub)
+        ) {
+          const ps = this.params.length ? this.params.map((p) => (p < 0 ? "" : String(p))).join(";") + ";" : "";
+          const cur = this.cur >= 0 ? String(this.cur) : "";
+          suffix = `\x1b[${this.prefix}${ps}${cur}${this.sub ? ":" : ""}${this.inter}`;
+        } else {
+          suffix = "\x1b[0?"; // enters S.CsiIgnore without side effects
+        }
+        break;
+      case P.CsiIgnore:
+        suffix = "\x1b[0?";
+        break;
+      case P.Osc:
+      case P.Str:
+        suffix = "\x1bP";
+        break;
+      case P.OscEsc:
+      case P.StrEsc:
+        suffix = "\x1bP\x1b";
+        break;
+    }
+    if (!suffix && !this.pendingUtf8.length) return EMPTY_BYTES;
+    const head = suffix ? new TextEncoder().encode(suffix) : EMPTY_BYTES;
+    if (!this.pendingUtf8.length) return head;
+    const out = new Uint8Array(head.length + this.pendingUtf8.length);
+    out.set(head, 0);
+    out.set(this.pendingUtf8, head.length);
+    return out;
+  }
+
+  /** Advances `offset` inside `buf` until the parser reaches Ground state, avoiding per-byte TextDecoder overhead on ASCII. */
+  advanceToGround(buf: Uint8Array, offset: number): number {
+    while (!this.inGround && offset < buf.length) {
+      if (this.pendingUtf8.length === 0 && buf[offset]! < 0x80) {
+        const b = buf[offset++]!;
+        this.feed(b, String.fromCharCode(b));
+      } else {
+        this.write(buf.subarray(offset, offset + 1));
+        offset++;
+      }
+    }
+    return offset;
   }
 
   /** Feeds output bytes (UTF-8, split anywhere); true when a tracked mode changed. */
   write(data: Uint8Array): boolean {
-    return this.text(this.dec.decode(data, { stream: true }));
+    if (!data.length) return false;
+    let combined = data;
+    if (this.pendingUtf8.length) {
+      combined = new Uint8Array(this.pendingUtf8.length + data.length);
+      combined.set(this.pendingUtf8, 0);
+      combined.set(data, this.pendingUtf8.length);
+    }
+    const cut = completeUtf8Len(combined);
+    this.pendingUtf8 = cut < combined.length ? combined.slice(cut) : EMPTY_BYTES;
+    if (cut === 0) return false;
+    return this.text(this.dec.decode(combined.subarray(0, cut)));
   }
 
   /** Feeds decoded text; true when a tracked mode changed. */
@@ -113,7 +266,7 @@ export class ModeTracker {
         return this.escape(c, ch);
       case P.EscInter:
         if (c >= 0x20 && c <= 0x2f) {
-          this.inter += ch;
+          if (this.inter.length < 2) this.inter += ch;
           return false;
         }
         this.st = P.Ground;
@@ -163,6 +316,7 @@ export class ModeTracker {
     this.inter = "";
     if (inter || ch !== "c" || !this.modes.size) return false;
     this.modes.clear();
+    this.groundSnap = null;
     return true;
   }
 
@@ -179,19 +333,33 @@ export class ModeTracker {
     if (c >= 0x30 && c <= 0x39) {
       if (!this.sub) this.cur = Math.min(0xffff, (this.cur < 0 ? 0 : this.cur) * 10 + (c - 0x30));
     } else if (c === 0x3b) {
+      if (this.params.length >= 64) {
+        this.st = P.CsiIgnore;
+        this.params.length = 0;
+        return false;
+      }
       this.params.push(this.cur);
       this.cur = -1;
       this.sub = false;
     } else if (c === 0x3a) this.sub = true; // sub-parameters: the mode is the first number
     else if (c >= 0x3c && c <= 0x3f) {
-      if (this.params.length || this.cur >= 0) this.st = P.CsiIgnore;
-      else this.prefix += ch;
-    } else if (c >= 0x20 && c <= 0x2f) this.inter += ch;
-    else if (c >= 0x40 && c <= 0x7e) {
+      if (this.params.length || this.cur >= 0 || this.prefix.length >= 2) {
+        this.st = P.CsiIgnore;
+        this.params.length = 0;
+      } else this.prefix += ch;
+    } else if (c >= 0x20 && c <= 0x2f) {
+      if (this.inter.length >= 2) {
+        this.st = P.CsiIgnore;
+        this.params.length = 0;
+      } else this.inter += ch;
+    } else if (c >= 0x40 && c <= 0x7e) {
       this.params.push(this.cur);
       this.st = P.Ground;
       return this.dispatch(ch);
-    } else this.st = P.CsiIgnore;
+    } else {
+      this.st = P.CsiIgnore;
+      this.params.length = 0;
+    }
     return false;
   }
 
@@ -200,6 +368,7 @@ export class ModeTracker {
     if (this.inter === "!" && f === "p" && !this.prefix) {
       // DECSTR: of the tracked modes, cursor keys and cursor visibility go back to their defaults.
       for (const n of [1, 25]) if (this.modes.delete(n)) changed = true;
+      if (changed) this.groundSnap = null;
       return changed;
     }
     if (this.inter || this.prefix !== "?" || (f !== "h" && f !== "l")) return false;
@@ -223,6 +392,7 @@ export class ModeTracker {
       if (this.modes.get(n) !== on) changed = true;
       this.modes.set(n, on);
     }
+    if (changed) this.groundSnap = null;
     return changed;
   }
 }
@@ -388,23 +558,61 @@ class PtySession {
     this.nudge = null;
   }
 
-  /** Mode prefix + the retained tail, starting at a line boundary when history was trimmed. */
+  /** Mode prefix + the retained tail, starting at a line boundary and in Ground state when history was trimmed. */
   private sendReplay(ws: ServerWebSocket<PtySocketData>) {
     if (!this.chunks.length) return;
     const first = this.chunks[0]!;
-    let head = first.data;
+    let chunkIdx = 0;
+    let offset = 0;
     const t = ModeTracker.from(first.state);
     if (this.ringTrimmed) {
-      // History was trimmed: the first chunk may start mid-escape or mid-UTF-8.
-      const nl = head.indexOf(0x0a);
+      // History was trimmed: the first chunk may start mid-escape, mid-string, or mid-UTF-8.
+      const nl = first.data.indexOf(0x0a);
       if (nl >= 0) {
         // The skipped bytes may change modes (a TUI exiting): the prefix must include them.
-        t.write(head.subarray(0, nl + 1));
-        head = head.subarray(nl + 1);
+        t.write(first.data.subarray(0, nl + 1));
+        offset = nl + 1;
+      }
+      // If no newline was skipped, consume any orphaned UTF-8 continuation bytes across chunk
+      // boundaries (feeding them to `t` so split C1 controls like 0xC2 | 0x90 decode before Ground sync).
+      if (offset === 0) {
+        while (chunkIdx < this.chunks.length) {
+          const buf = this.chunks[chunkIdx]!.data;
+          while (offset < buf.length && (buf[offset]! & 0xc0) === 0x80) {
+            t.write(buf.subarray(offset, offset + 1));
+            offset++;
+          }
+          if (offset < buf.length) break;
+          chunkIdx++;
+          offset = 0;
+          if (!t.hasPendingUtf8) break;
+        }
+      }
+      // If the cut landed inside an OSC/DCS/CSI/ESC sequence, advance until Ground state:
+      // emitting mid-string bytes to a fresh client (which starts in Ground) would execute
+      // sequences (such as C1 CSI ?2004l) that the live terminal ignored as string data.
+      while (!t.inGround && chunkIdx < this.chunks.length) {
+        const buf = this.chunks[chunkIdx]!.data;
+        offset = t.advanceToGround(buf, offset);
+        if (offset >= buf.length) {
+          chunkIdx++;
+          offset = 0;
+        }
       }
     }
     const prefix = modesPrefix(t.modes);
-    const parts = [new TextEncoder().encode(prefix), head, ...this.chunks.slice(1).map((c) => c.data)];
+    const tail: Uint8Array[] = [];
+    if (chunkIdx < this.chunks.length) {
+      const head = this.chunks[chunkIdx]!.data.subarray(offset);
+      if (head.length) tail.push(head);
+      for (let i = chunkIdx + 1; i < this.chunks.length; i++) tail.push(this.chunks[i]!.data);
+    } else {
+      // Every retained chunk was consumed while still mid-sequence (or mid-UTF-8): put the client
+      // into the matching parser state so live bytes continuing that sequence stay in sync.
+      const restore = t.stateRestoreBytes();
+      if (restore.length) tail.push(restore);
+    }
+    const parts = [new TextEncoder().encode(prefix), ...tail];
     ws.send(JSON.stringify({ t: "replay" }));
     ws.sendBinary(new Uint8Array(Bun.concatArrayBuffers(parts)));
   }

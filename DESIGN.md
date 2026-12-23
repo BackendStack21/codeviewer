@@ -1273,3 +1273,46 @@ A third pass closed what was left:
 What stays: REP of a screenful on a very large screen is real work for every sequence (bounded by the
 screen size and the 512 KB replay ring), and a tracked blob over the 8 MB text limit reads as absent in
 Since Checkpoint.
+
+---
+
+## 33. Round 24: security audit & adversarial review
+
+A focused security audit across the server, git hardening, updater, terminal replay, image checks and
+landing page validated each finding with a failing RED test before fixing (`test/security.audit.test.ts`),
+followed by two rounds of adversarial code review (security + edge-case/UX) whose findings were also
+validated RED before fixing (`test/security.adversarial.test.ts`, `test/security.adversarial2.test.ts`).
+
+| Finding | Fix |
+| --- | --- |
+| `Terminal.csiInter` executed DECSTR (`CSI ! p`) without checking that the prefix was empty, while `ModeTracker` checked `!prefix`, so `CSI ? ! p` desynced cursor/app-cursor modes across reload | Require `!pre` in `Terminal.csiInter` for DECSTR so client and server parsers agree |
+| `PtySession.sendReplay` cut a trimmed replay ring at the first `\n` inside open OSC/DCS/APC/PM/SOS strings, dropped split UTF-8 bytes across chunk boundaries, stripped UTF-8 BOMs inconsistently with `Terminal`, left `ModeTracker` CSI params unbounded (O(N²) replay-ring OOM), and dropped bare `\x1b[` into `CsiIgnore` on mid-sequence reconnect | Use `{ ignoreBOM: true }` in both `ModeTracker` and `Terminal`, bound CSI `params`/`prefix`/`inter` (plus cached Ground `TrackerState` snapshots), track pending UTF-8 bytes across chunks, advance trimmed replays past multi-chunk UTF-8 continuation bytes and unfinished sequences, and preserve bare `\x1b[` / active sequence state via `stateRestoreBytes()` |
+| `svgUseExpansion` could be bypassed by custom XLink prefixes, comments, character references (including leading-zero refs), `<!DOCTYPE svg SYSTEM "<!--">` literals, UTF-16/UTF-32 SVGs, internal DTD `<!ENTITY>` subsets, chained `<use id="…">` tags, dual `xml:id`+`id` attributes, spoofed attributes, or quadratic O(depth × uses) nesting; `imageSize` skipped JPEG `0xFF` fill bytes | Preserve quoted literals in `<!DOCTYPE>` during noise stripping, decode leading-zero XML char refs, decode UTF-16 and refuse UTF-32 SVGs, refuse internal DTDs/`<!ENTITY>`, scan tags in O(n) with direct parent→child containment graph + iterative evaluation, and skip JPEG `0xFF` fill bytes |
+| `Updater` followed redirects automatically (`redirect: "follow"`), allowed non-default ports or userinfo on pinned hosts, and left `rel.html_url` unpinned to the repository's releases path | `fetchPinned` uses `redirect: "manual"` and validates every redirect hop (`301/302/303/307/308`) against `https:`, no port/userinfo, and allowed hosts; `html_url` is pinned to `https://github.com/BackendStack21/codeviewer/releases` |
+| A hostile repository could hang or exhaust memory in git via `include.path` / `includeIf.*.path` (including `~user/` and `%(prefix)/`), repo-local `core.excludesFile` (including subdir/worktree relative paths), trailing-space `gitdir:` in `.git` files, loose `HEAD` symref targets, `objects/info/commit-graph`, `objects/pack/multi-pack-index`, or `logs/refs/stash` | Add `core.commitGraph=false` to `HARDEN` (leaving user global ignores intact), add `commit-graph`, `multi-pack-index`, `refs/stash`, `logs/refs/stash` and `HEAD` loose symref checks to `gitDirFilesOk`, parse `git-config(1)` with `root` threaded in (refusing `~user/`/`%(prefix)/`, allowing `/dev/null` and directory collisions), and strip only `\r`/`\n` from `gitdir:` in `preflight()` |
+| `linkTitle` returned raw OSC 8 URIs into `canvas.title`; `unsafePath` allowed Unicode tag chars and `<(`/`>(`/ `=(` process substitution; `TerminalView.paste` passed C0 signal bytes (`^C`/`^D`/`^Z`/`^\`) inside bracketed paste | Sanitize `linkTitle` via `showHidden()`, tighten `unsafePath`, and strip C0 controls (except `\t`/`\r`), ESC, DEL and C1 inside bracketed paste |
+| `docs/site.js` built the SHA-256 copy button with `innerHTML` and allowed shell metacharacters or leading `-`/`..` in copied download URLs, asset names and tags | Build the button with `createElement`/`textContent`, validate SHA-256 hex, tighten `SAFE_NAME`/`SAFE_TAG` (no leading `-` or `..`), and require strict alphanumeric/dot/dash/underscore path segments on `https://github.com/<repo>/releases/download/<tag>/<asset>` |
+
+---
+
+## 34. Round 25: in-memory review notes for agent workflows
+
+Reviewing an agent's changes across several files previously meant jumping back and forth to paste one
+`path:line` reference at a time. Review Notes closes the loop while staying strictly read-only and in
+memory (like Checkpoints and Back/Forward):
+
+- `src/client/reviewnotes.ts` keeps up to 200 notes (`path:line` / `path:from-to` + text up to 4,000
+  chars, stripped of control, bidi and Unicode tag characters, refusing `unsafePath` names) and formats
+  them as a clean Markdown list for the clipboard or for terminal paste.
+- `formatReviewNotesForTerminal` preserves multi-line Markdown when bracketed paste is active (wrapped
+  by `TerminalView.paste` with ESC/C1 stripped and no trailing newline), and collapses to a single line
+  with no CR/LF or tabs when bracketed paste is off so pasting into a plain shell can never press Enter
+  or trigger completion.
+- `src/client/reviewnotesctl.ts` provides the `⌥⌘M` / `Ctrl+Alt+M` modal composer (built with `h()` /
+  `textContent` only, with `aria-labelledby`/`aria-describedby`, IME-safe Escape, Tab focus trap, and
+  capture-phase app shortcut isolation while open), palette picker (**Review: Show Notes…**, showing
+  `path:line` as label and note body as detail), status-bar counter pill, and CodeView gutter dots
+  (`.has-note`). Diff tabs resolve the target line from the clicked row (walking to the nearest surviving
+  row on deleted lines) or active hunk, clamped to the new file's line count.
+
+

@@ -345,6 +345,9 @@ export class Palette {
     if (!it) return;
     this.el.hidden = true;
     this.picked = null;
+    this.input.setAttribute("aria-expanded", "false");
+    const prev = this.prevFocus as HTMLElement | null;
+    if (prev && prev.isConnected !== false) prev.focus?.();
     it.run();
   }
 }

@@ -152,6 +152,8 @@ export class CodeView {
   private gitMarks: Uint8Array = new Uint8Array(0);
   private blame: { line: number; html: string } | null = null;
   private peek: HTMLElement | null = null;
+  /** 0-based lines carrying an in-memory review note. */
+  private noteLines: ReadonlySet<number> = new Set();
 
   // find state
   private query = "";
@@ -348,7 +350,7 @@ export class CodeView {
 
   /** Re-applies the model range to the freshly rendered rows. */
   private restoreSelection() {
-    if (!this.sel) return;
+    if (!this.sel || !this.visible || !this.el.isConnected) return;
     if (this.held) {
       // Never fight the browser mid-drag unless the render destroyed the anchor (the selection then
       // collapses onto a container such as .code-lines, which is not inside any row's text).
@@ -522,6 +524,13 @@ export class CodeView {
     this.revealLine(next);
   }
 
+  /** Marks 0-based lines that carry an in-memory review note. */
+  setNoteLines(lines: ReadonlySet<number>) {
+    this.noteLines = lines;
+    this.stale = true;
+    if (this.visible) this.schedule();
+  }
+
   /** Inline blame annotation shown at the end of the active line. */
   setBlame(line: number, html: string | null) {
     this.blame = html === null ? null : { line, html };
@@ -667,6 +676,7 @@ export class CodeView {
       let cls = "ln";
       if (i === this.activeLine) cls += " active";
       if (this.changed[i]) cls += " mod";
+      if (this.noteLines.has(i)) cls += " has-note";
       const gm = this.gitMarks[i]!;
       if (gm & ADDED) cls += " git-add";
       else if (gm & MODIFIED) cls += " git-mod";
@@ -761,6 +771,17 @@ export class CodeView {
   lastVisibleLine(): number {
     const s = this.scroller;
     return Math.max(this.firstVisibleLine(), Math.ceil((s.scrollTop + (s.clientHeight || 800)) / this.lh) - 1);
+  }
+
+  /** Clears any active model and DOM selection (e.g. when jumping to a specific line). */
+  clearSelection() {
+    this.sel = null;
+    this.applied = null;
+    const ds = window.getSelection?.();
+    if (ds && ds.rangeCount > 0 && !ds.isCollapsed && (this.el.contains(ds.anchorNode) || this.el.contains(ds.focusNode))) {
+      ds.removeAllRanges();
+    }
+    this.syncBlame();
   }
 
   /** Scrolls so that 0-based `line` is visible (centered when far away). */

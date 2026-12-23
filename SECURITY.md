@@ -42,7 +42,9 @@ Every git call runs with filters, textconv, diff drivers, fsmonitor, signature c
 hooks (`core.hooksPath=/dev/null`) and submodules off, with driver overrides passed as
 `GIT_CONFIG_KEY_n`/`VALUE_n`, and never writes the index (`diff.autoRefreshIndex=false`: a diff
 otherwise refreshes it, and writing the index runs the repository's `post-index-change` hook).
-Files git reads whole (`config`, `HEAD`, `commondir`, `info/*`, `objects/info/alternates`, …) must
+Files git reads whole (`config`, `HEAD`, `commondir`, `info/*`, `objects/info/alternates`,
+`objects/info/commit-graph`, `objects/pack/multi-pack-index`, `logs/refs/stash`, plus any files
+named by `include.path`, `includeIf.*.path` or repo-local `core.excludesFile`) must
 be regular files of a sane size, or git is not used for that folder; `GIT_DIR`-style variables from
 the environment are dropped. No git call may use a transport (`GIT_ALLOW_PROTOCOL` empty, `GIT_NO_LAZY_FETCH`):
 a partial clone would otherwise fetch missing objects from its promisor remote, running the
@@ -59,14 +61,18 @@ the code view draws on hidden characters, are hints for review, not a verdict: a
 in an ordinary file carries no flag. Checkpoints ("Changes: Set Checkpoint") live in the page's
 memory only; nothing is written to disk or sent anywhere.
 
-Commands that type into a terminal ("Insert Reference in Terminal") send one line as a paste and
-never press Enter, and refuse file names with control characters or command substitution.
+Commands that type into a terminal ("Insert Reference in Terminal", "Review: Send Notes to Terminal")
+send their text as a paste and never press Enter (when bracketed paste is off, review notes collapse
+to a single line with no CR/LF or tabs), and refuse file names with control characters or command substitution.
+Review notes live in the page's memory only; nothing is written to disk or sent anywhere.
 After a reload the server restores the terminal's input modes (bracketed paste, mouse) with a parser
-that mirrors the page's, so output cannot make the two disagree.
+that mirrors the page's, preserves split UTF-8 bytes across chunks, and advances trimmed replays back
+to ground state (or restores the matching mid-sequence parser state), so output cannot make the two disagree.
 
 ## Updates
 
-The in-app updater downloads only from GitHub over https, caps the sizes it will read, requires a
+The in-app updater downloads only from GitHub over https on the default port with no userinfo
+(validating every redirect hop and pinning the release link to this repository's releases path), caps the sizes it will read, requires a
 valid Ed25519 signature on `SHA256SUMS` from `packaging/update-key.pub`, verifies the file's SHA-256
 and swaps the installation atomically. The checksum is taken from the file as written, so a short
 write (a full disk) fails it. Prerelease versions (a `-` in the tag) are never offered.

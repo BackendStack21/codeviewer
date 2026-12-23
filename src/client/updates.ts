@@ -63,6 +63,10 @@ export class Updates {
 
   private returnTo: Element | null = null;
 
+  get isOpen(): boolean {
+    return !this.el.hidden;
+  }
+
   open() {
     this.returnTo = document.activeElement;
     this.el.hidden = false;

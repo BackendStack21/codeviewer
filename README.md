@@ -43,6 +43,11 @@ Every feature below has a screenshot in the [feature tour](https://codeviewer.21
   plus the lines in a fenced block) and **Insert Reference in Terminal**, which types it at the
   prompt as a paste, never with Enter. The same form opens back in the viewer with ⌘-click or
   `codeviewer open`.
+- **Review notes for your agent:** ⌥⌘M (Ctrl+Alt+M on Linux) attaches an in-memory note to the
+  current line, selection or diff row (noted lines get a dot in the gutter, and the status bar
+  counts them). Collect feedback across files, jump through them with **Review: Show Notes…**, and
+  paste the whole list into the agent with **Review: Send Notes to Terminal** (or **Review: Copy
+  Notes**). Notes live in memory only, never write to disk, and never press Enter.
 - **Git (read-only):**
   - Explorer status letters and colors (M A U D R C), with folders rolled up and ignored files dimmed.
   - Colored tabs.
@@ -146,6 +151,7 @@ Closing the app window quits codeviewer. Settings live in `~/.config/codeviewer/
 | ⌘F · ⌃G | Find in file · go to line |
 | ⌘⇧O / Ctrl+Shift+O | Go to symbol in the file (or `@` in ⌘P) |
 | ⌥⌘C / Ctrl+Alt+C | Copy a `path:line` reference to the cursor or selected lines |
+| ⌥⌘M / Ctrl+Alt+M | Add or edit an in-memory review note on the current line (palette: show, copy or send notes to terminal) |
 | ⌘⇧F / Ctrl+Shift+F | Search in files |
 | F4 / ⇧F4 | Next / previous search result |
 | ⌘B · ⌘⇧E | Toggle sidebar · focus explorer |

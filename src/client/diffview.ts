@@ -126,6 +126,7 @@ export class DiffView {
   private stale = true;
   private window = { first: 0, last: -1 };
   private cur = -1;
+  private selectedLine = 0;
   private flashAt = 0;
   private ro: ResizeObserver | null = null;
 
@@ -174,7 +175,24 @@ export class DiffView {
       this.open.add(Number(gap.dataset.g));
       this.rebuild();
     };
-    this.rowsEl.addEventListener("click", openGap);
+    this.rowsEl.addEventListener("click", (e) => {
+      const row = (e.target as HTMLElement).closest<HTMLElement>(".dr");
+      if (row && !row.classList?.contains?.("dr-gap")) {
+        const dns = row.querySelectorAll?.(".dn");
+        let line = Number(dns?.[1]?.textContent);
+        if (!(line > 0)) {
+          // Deleted row (blank new-file line): resolve its hunk directly from the old-file line number
+          // so large deletion hunks beyond the virtualized DOM window still target accurately.
+          const oldLine = Number(dns?.[0]?.textContent);
+          if (oldLine > 0) {
+            const hk = this.hunks.find((h) => oldLine - 1 >= h.a0 && oldLine - 1 < h.a1);
+            if (hk) line = Math.max(1, Math.min(hk.b0 + 1, Math.max(1, this.newLines.length)));
+          }
+        }
+        if (line > 0) this.selectedLine = line;
+      }
+      openGap(e);
+    });
     this.rowsEl.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") openGap(e);
     });
@@ -215,6 +233,7 @@ export class DiffView {
       this.newLines = [];
       this.hunks = [];
       this.rows = [];
+      this.selectedLine = 0;
       this.showNotice(
         note ??
           (oldText === null && newText === null
@@ -232,7 +251,9 @@ export class DiffView {
       if (hunks.length !== this.hunks.length) {
         this.open.clear();
         this.cur = -1;
+        this.selectedLine = 0;
       }
+      if (this.selectedLine > this.newLines.length) this.selectedLine = 0;
       this.hunks = hunks;
       if (this.hunks.length) {
         this.notice.hidden = true;
@@ -286,9 +307,19 @@ export class DiffView {
     return true;
   }
 
+  /** 1-based target line in the new file for a review note (clicked row, current hunk, or first changed line). */
+  noteLine(): number {
+    const max = Math.max(1, this.newLines.length);
+    if (this.selectedLine > 0) return Math.min(this.selectedLine, max);
+    const hk = this.cur >= 0 ? this.hunks[this.cur] : this.hunks[0];
+    if (hk) return Math.max(1, Math.min(hk.b0 + 1, max));
+    return 1;
+  }
+
   /** Reveals hunk `i` (0-based), opening any gap that hides its neighbourhood. */
   showHunk(i: number) {
     this.cur = i;
+    this.selectedLine = 0;
     const row = this.rows.findIndex((r) => (r.k === "del" || r.k === "add") && r.hk === i);
     if (row < 0) return;
     const top = row * this.lh;

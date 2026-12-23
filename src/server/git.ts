@@ -1,6 +1,7 @@
 import { watch, type FSWatcher } from "node:fs";
 import { HEAVY_DIRS, isHeavyFile } from "./index.ts";
-import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { looksBinary, openRegular } from "./files.ts";
 import { scanHidden } from "../client/hidden.ts";
@@ -159,6 +160,7 @@ const HARDEN = [
   "-c", "color.ui=false",
   "-c", "log.showSignature=false",
   "-c", "core.attributesFile=/dev/null",
+  "-c", "core.commitGraph=false",
   "-c", "submodule.recurse=false",
   "-c", "status.submoduleSummary=false",
   // A mailmap file is read whole by log/blame: a hostile config can point it at /dev/zero.
@@ -253,7 +255,7 @@ export class Git {
 
   private async computeOverrides(): Promise<Record<string, string | undefined> | null> {
     // Re-checked for every operation: the repository can change while it is open.
-    if (!this.gitDirs.every(gitDirFilesOk)) return null;
+    if (!this.gitDirs.every((d) => gitDirFilesOk(d, this.root))) return null;
     const r = await run(this.bin, this.root, [...HARDEN, "config", "--name-only", "-z", "--get-regexp", "^(filter|diff|merge)\\."], 16 << 20, this.env);
     // Fail closed: a cut-off or failed listing would leave every driver after the cut armed.
     // (Exit code 1 means no driver is defined.)
@@ -872,12 +874,205 @@ export function parseHistory(out: string, prefix = ""): HistoryEntry[] {
 const GIT_FILES: [string, number][] = [
   ["HEAD", 1 << 20], ["commondir", 1 << 16], ["gitdir", 1 << 16], ["shallow", 64 << 20], ["config", 16 << 20],
   ["config.worktree", 16 << 20], ["info/attributes", 16 << 20], ["info/exclude", 16 << 20], ["info/grafts", 16 << 20],
-  ["info/sparse-checkout", 16 << 20], ["objects/info/alternates", 1 << 20], ["objects/info/commit-graphs/commit-graph-chain", 1 << 20],
-  ["packed-refs", 2 ** 30], ["index", 4 * 2 ** 30], ["sharedindex", 4 * 2 ** 30], // not `4 << 30`: that overflows to 0
+  ["info/sparse-checkout", 16 << 20], ["objects/info/alternates", 1 << 20], ["objects/info/commit-graph", 2 ** 30], ["objects/info/commit-graphs/commit-graph-chain", 1 << 20],
+  ["objects/pack/multi-pack-index", 2 ** 30], ["packed-refs", 2 ** 30], ["refs/stash", 1 << 16], ["logs/refs/stash", 16 << 20], ["index", 4 * 2 ** 30], ["sharedindex", 4 * 2 ** 30], // not `4 << 30`: that overflows to 0
 ];
 
+const MAX_CONFIG_BYTES = 16 << 20;
+
+/**
+ * Extracts `include.path`, `includeIf.*.path` and `core.excludesFile` values from a git config file
+ * following `git-config(1)` syntax (inline `[sec] key = val`, legacy `[sec.sub]`, escaped quotes in
+ * headers and values, `\` line continuations, mid-value quotes, unspaced `#`/`;` comments).
+ */
+function configFileRefs(text: string): { includes: string[]; excludes: string[] } {
+  const includes: string[] = [];
+  const excludes: string[] = [];
+  let section = "";
+  let i = 0;
+  const n = text.length;
+  const skipWs = () => {
+    while (i < n && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) i++;
+  };
+  const skipLine = () => {
+    const nl = text.indexOf("\n", i);
+    i = nl < 0 ? n : nl + 1;
+  };
+  while (i < n) {
+    skipWs();
+    if (i >= n) break;
+    const ch = text[i]!;
+    if (ch === "#" || ch === ";") {
+      skipLine();
+      continue;
+    }
+    if (ch === "[") {
+      i++;
+      const sStart = i;
+      while (i < n && /[A-Za-z0-9-]/.test(text[i]!)) i++;
+      section = text.slice(sStart, i).toLowerCase();
+      // Optional quoted subsection `[section "sub\"name"]` or legacy `[section.sub]`
+      while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+      if (i < n && text[i] === '"') {
+        i++;
+        while (i < n && text[i] !== "\n") {
+          if (text[i] === "\\" && i + 1 < n) i += 2;
+          else if (text[i] === '"') {
+            i++;
+            break;
+          } else i++;
+        }
+      }
+      while (i < n && text[i] !== "]" && text[i] !== "\n") i++;
+      if (i < n && text[i] === "]") i++;
+      continue; // a `key = value` may follow on the very same line
+    }
+    // Key name
+    const kStart = i;
+    while (i < n && /[A-Za-z0-9-]/.test(text[i]!)) i++;
+    const key = text.slice(kStart, i).toLowerCase();
+    while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+    if (!key || i >= n || text[i] !== "=") {
+      skipLine();
+      continue;
+    }
+    i++; // consume '='
+    while (i < n && (text[i] === " " || text[i] === "\t")) i++;
+    let val = "";
+    let pendingSpace = "";
+    let inQuote = false;
+    while (i < n) {
+      const c = text[i]!;
+      if (!inQuote && (c === "\n" || c === "#" || c === ";")) {
+        if (c === "#" || c === ";") skipLine();
+        else i++;
+        break;
+      }
+      if (c === "\\") {
+        i++;
+        if (i >= n) break;
+        const esc = text[i]!;
+        if (esc === "\n") {
+          i++;
+          continue; // line continuation
+        }
+        if (esc === "\r" && text[i + 1] === "\n") {
+          i += 2;
+          continue; // CRLF line continuation
+        }
+        val += pendingSpace + (esc === "n" ? "\n" : esc === "t" ? "\t" : esc === "b" ? "\b" : esc);
+        pendingSpace = "";
+        i++;
+        continue;
+      }
+      if (c === '"') {
+        inQuote = !inQuote;
+        i++;
+        continue;
+      }
+      if (!inQuote && (c === " " || c === "\t" || c === "\r")) {
+        if (val.length > 0 && c !== "\r") pendingSpace += c;
+        i++;
+        continue;
+      }
+      val += pendingSpace + c;
+      pendingSpace = "";
+      i++;
+    }
+    if (!val) continue;
+    if ((section === "include" || section === "includeif") && key === "path") includes.push(val);
+    else if (section === "core" && key === "excludesfile") excludes.push(val);
+  }
+  return { includes, excludes };
+}
+
+function checkTargetFile(target: string): "ok" | "missing" | "bad" {
+  if (target === "/dev/null") return "missing";
+  let st;
+  try {
+    st = lstatSync(target);
+  } catch {
+    return "missing"; // git ignores missing include/excludes targets
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      st = statSync(target);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+      return "bad";
+    }
+  }
+  if (st.isDirectory()) return "missing"; // git gets EISDIR and ignores it; only special/oversized files are dangerous
+  if (!st.isFile() || st.size > MAX_CONFIG_BYTES) return "bad";
+  return "ok";
+}
+
+/** Git expands `~<user>/` (getpwnam) and `%(prefix)/` inside config paths; refuse them rather than guessing. */
+const UNRESOLVED_GIT_PATH = /^~(?:$|[^/])|^%\(/;
+
+/** True when every file included or referenced as excludesFile by `cfgPath` (transitively) is safe to read. */
+function configIncludesOk(cfgPath: string, root?: string, seen = new Set<string>(), depth = 0): boolean {
+  if (depth > 8) return false;
+  let text: string;
+  try {
+    text = readFileSync(cfgPath, "utf8");
+  } catch {
+    return true;
+  }
+  const base = path.dirname(cfgPath);
+  const { includes, excludes } = configFileRefs(text);
+  for (const raw of excludes) {
+    if (UNRESOLVED_GIT_PATH.test(raw)) return false;
+    const candidates = raw.startsWith("~/")
+      ? [path.join(os.homedir(), raw.slice(2))]
+      : path.isAbsolute(raw)
+        ? [raw]
+        : [...new Set([path.resolve(base, raw), path.resolve(path.dirname(base), raw), ...(root ? [path.resolve(root, raw)] : [])])];
+    for (const target of candidates) {
+      if (checkTargetFile(target) === "bad") return false;
+    }
+  }
+  for (const raw of includes) {
+    if (UNRESOLVED_GIT_PATH.test(raw)) return false;
+    const target = raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : path.resolve(base, raw);
+    if (seen.has(target)) continue;
+    seen.add(target);
+    const res = checkTargetFile(target);
+    if (res === "bad") return false;
+    if (res === "ok" && !configIncludesOk(target, root, seen, depth + 1)) return false;
+  }
+  return true;
+}
+
+/** Checks that any loose symref chain starting at `HEAD` in `dir` resolves to missing or small regular files. */
+function headRefOk(dir: string): boolean {
+  let rel = "HEAD";
+  for (let hop = 0; hop < 5; hop++) {
+    const p = path.resolve(dir, rel);
+    const inside = path.relative(dir, p);
+    if (inside === ".." || inside.startsWith(".." + path.sep) || path.isAbsolute(inside)) return false;
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      return true;
+    }
+    if (!st.isFile() || st.size > 1 << 16) return false;
+    let text: string;
+    try {
+      text = readFileSync(p, "utf8").trim();
+    } catch {
+      return true;
+    }
+    if (!text.startsWith("ref:")) return true;
+    rel = text.slice(4).trim();
+    if (!rel) return true;
+  }
+  return false;
+}
+
 /** True when every file of GIT_FILES that exists in `dir` is a regular file within its size. */
-export function gitDirFilesOk(dir: string): boolean {
+export function gitDirFilesOk(dir: string, root?: string): boolean {
   for (const [name, max] of GIT_FILES) {
     let st;
     try {
@@ -886,6 +1081,11 @@ export function gitDirFilesOk(dir: string): boolean {
       continue; // absent: fine
     }
     if (!st.isFile() || st.size > max) return false;
+  }
+  if (!headRefOk(dir)) return false;
+  for (const cfg of ["config", "config.worktree"]) {
+    const p = path.join(dir, cfg);
+    if (existsSync(p) && !configIncludesOk(p, root)) return false;
   }
   return true;
 }
@@ -907,17 +1107,19 @@ function preflight(root: string): boolean {
     let gitDir = dotgit;
     if (!st.isDirectory()) {
       // A worktree's `.git` file: small and regular (a FIFO or /dev/zero in its place is refused).
+      // Git strips only trailing CR/LF from `gitdir:` (never trailing spaces).
       if (!st.isFile() || st.size > 4096) return false;
-      const m = /^gitdir:\s*(.+?)\s*$/m.exec(readFileSync(dotgit, "utf8"));
-      if (!m) return true; // not a repository git recognises; it will say so itself
-      gitDir = path.resolve(d, m[1]!);
+      const firstLine = readFileSync(dotgit, "utf8").split(/\r?\n/, 1)[0] ?? "";
+      const m = /^gitdir: *(.*)$/.exec(firstLine);
+      if (!m || !m[1]) return true; // not a repository git recognises; it will say so itself
+      gitDir = path.resolve(d, m[1]);
     }
-    if (!gitDirFilesOk(gitDir)) return false;
+    if (!gitDirFilesOk(gitDir, root)) return false;
     let common = "";
     try {
       common = readFileSync(path.join(gitDir, "commondir"), "utf8").trim(); // checked above: small, regular
     } catch {}
-    return !common || gitDirFilesOk(path.resolve(gitDir, common));
+    return !common || gitDirFilesOk(path.resolve(gitDir, common), root);
   }
 }
 

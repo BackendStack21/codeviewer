@@ -107,6 +107,8 @@ export class Editor {
   onChange: () => void = () => {};
   /** A diff tab asked for the next/previous changed file. */
   onDiffStep: (dir: 1 | -1) => void = () => {};
+  /** Returns the 0-based lines carrying review notes for a path. */
+  noteLinesFor: (path: string) => ReadonlySet<number> = () => new Set();
   git: GitState | null = null;
   private diffContext: DiffContext = { rev: null, vs: "vs HEAD" };
 
@@ -153,7 +155,10 @@ export class Editor {
       if (opts.line && tab.md) await this.toSource(tab);
       if (opts.line && tab.code) {
         if (opts.col !== undefined && opts.len) tab.code.showRange(opts.line - 1, opts.col, opts.col + opts.len);
-        else tab.code.revealLine(opts.line - 1);
+        else {
+          tab.code.clearSelection();
+          tab.code.revealLine(opts.line - 1);
+        }
       } else if (opts.line && !tab.md && !tab.image) tab.goto = { line: opts.line, col: opts.col, len: opts.len }; // still loading
     }
     if (opts.focus !== false && this.active === tab) tab.code?.focus();
@@ -437,6 +442,7 @@ export class Editor {
           tab.el.replaceChildren();
           tab.code?.dispose();
           tab.code = new CodeView(f.text, tab.lang, this.fontSize);
+          tab.code.setNoteLines(this.noteLinesFor(tab.path));
           const code = tab.code;
           const blame = debounce((line: number) => void this.loadBlame(tab, code, line), 180);
           code.onActiveLine = (line) => {
@@ -728,6 +734,28 @@ export class Editor {
     t?.code?.focus();
   }
 
+  /** Refreshes review-note gutter indicators on every open code tab. */
+  refreshNoteLines() {
+    for (const t of this.tabs) t.code?.setNoteLines(this.noteLinesFor(t.path));
+  }
+
+  /** Target (path + 1-based line span) for attaching a review note in the active tab, or an explanation. */
+  noteTarget(): { path: string; span: Span } | string {
+    const t = this.active;
+    if (!t) return "Open a file first";
+    if (t.kind === "error" || t.kind === "dir") return "Open a file to add a review note";
+    if (t.diff) {
+      const line = t.diff.noteLine();
+      return { path: t.path, span: { from: line, to: line } };
+    }
+    if (!t.code) return { path: t.path, span: { from: 1, to: 1 } };
+    const max = Math.max(1, t.code.lineCount);
+    const span = lineSpan(t.code.selection, t.code.activeLine);
+    if (span) return { path: t.path, span: { from: Math.min(span.from, max), to: Math.min(span.to, max) } };
+    const line = Math.max(1, Math.min(t.code.firstVisibleLine() + 1, max));
+    return { path: t.path, span: { from: line, to: line } };
+  }
+
   /**
    * What Copy Reference names in the active tab: the selected lines (or the cursor line) of a code
    * view, the bare path of a preview or image, or why there is nothing to reference.
@@ -742,7 +770,11 @@ export class Editor {
 
   goToLine(line: number) {
     const t = this.active;
-    if (t?.md) return void this.toSource(t).then(() => t.code?.revealLine(line - 1));
+    if (t?.md) return void this.toSource(t).then(() => {
+      t.code?.clearSelection();
+      t.code?.revealLine(line - 1);
+    });
+    t?.code?.clearSelection();
     t?.code?.revealLine(line - 1);
   }
 
@@ -917,7 +949,7 @@ class ImageView {
         this.blobUrl = u;
         this.img.src = u;
       },
-      (e: unknown) => void this.undecodable(e instanceof Error && /too large|too many times/.test(e.message) ? e.message : undefined),
+      (e: unknown) => void this.undecodable(e instanceof Error && /too large|too many times|cannot be drawn safely/.test(e.message) ? e.message : undefined),
     );
   }
 

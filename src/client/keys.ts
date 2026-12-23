@@ -73,6 +73,16 @@ export function navKey(e: KeyLike, o: { isMac: boolean; inTerm: boolean }): "bac
   return o.isMac ? (e.altKey ? null : "back") : e.altKey ? "back" : null;
 }
 
+/**
+ * Cmd+Option+M / Ctrl+Alt+M: add or edit an in-memory review note on the current line or selection.
+ * On macOS Option turns M into "µ", so the physical KeyM also counts when the key is not a letter.
+ */
+export function noteKey(e: KeyLike, o: { isMac: boolean }): boolean {
+  const mod = o.isMac ? !!e.metaKey : !!e.ctrlKey;
+  if (!mod || !e.altKey || e.shiftKey) return false;
+  return e.key.toLowerCase() === "m" || (e.code === "KeyM" && !/^[a-z]$/i.test(e.key));
+}
+
 /** Alt+F6 / Alt+Shift+F6: next / previous unreviewed changed file (1 / -1). Never from a focused terminal. */
 export function unreviewedKey(e: KeyLike, o: { inTerm: boolean }): 1 | -1 | null {
   if (o.inTerm || e.key !== "F6" || !e.altKey || e.ctrlKey || e.metaKey) return null;

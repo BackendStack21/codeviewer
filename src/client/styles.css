@@ -1108,6 +1108,18 @@ svg {
 .ln.mod .g {
   color: var(--accent);
 }
+/* line carrying an in-memory review note */
+.ln.has-note .g::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  margin-top: -2.5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
 
 /* git gutter: bars for added/modified lines, a wedge where lines were deleted */
 .ln[class*="git-"] .g::after {
@@ -1923,6 +1935,10 @@ button.st-item:hover {
   color: var(--accent) !important;
   font-weight: 600;
 }
+.st-notes {
+  color: var(--accent) !important;
+  font-weight: 500;
+}
 .st-up {
   display: inline-grid;
   place-items: center;
@@ -2079,6 +2095,44 @@ li[data-state="done"] .upd-mark {
 .btn:disabled {
   opacity: 0.6;
   cursor: default;
+}
+.upd-head p.note-ref {
+  font: 12px/1.4 var(--font-mono);
+  color: var(--accent);
+  word-break: break-all;
+}
+.note-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--fg-strong);
+  font: 13px/1.5 var(--font-ui);
+  resize: vertical;
+  min-height: 84px;
+  outline: none;
+}
+.note-input:focus {
+  border-color: var(--accent);
+}
+.upd-actions.note-actions {
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.note-hint {
+  margin-right: auto;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+.btn.note-del {
+  color: var(--git-del);
+}
+.sym-note {
+  color: var(--accent);
 }
 
 .fatal {

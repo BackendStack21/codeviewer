@@ -153,8 +153,9 @@ export interface UpdaterOptions {
   assetHosts?: string[];
 }
 
-/** Where GitHub serves release assets (the initial URL; GitHub's own redirects are followed). */
+/** Where GitHub serves release assets (every redirect hop must stay on these hosts). */
 export const ASSET_HOSTS = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 /** SHA256SUMS and its signature are tiny; a hostile host must not make us buffer gigabytes. */
 const MAX_SUMS_BYTES = 1 << 20;
 /** No release asset is anywhere near this; the download stops here before any verification. */
@@ -252,16 +253,42 @@ export class Updater {
     this.assetHosts = o.assetHosts ?? ASSET_HOSTS;
   }
 
-  /** Release assets come only from the release host, over TLS: the API answer names the URLs. */
-  private assetUrl(url: string): string {
+  /** Release assets and redirects stay on the allowed hosts, over TLS, on the default port with no userinfo. */
+  private pinnedUrl(url: string, hosts: string[]): string {
     let u: URL;
     try {
       u = new URL(url);
     } catch {
       throw new Error("release asset has an invalid URL");
     }
-    if (u.protocol !== "https:" || !this.assetHosts.includes(u.hostname)) throw new Error(`refusing to download from ${u.host}`);
+    if (u.protocol !== "https:" || u.port || u.username || u.password || !hosts.includes(u.hostname)) {
+      throw new Error(`refusing to download from ${u.host}`);
+    }
     return u.href;
+  }
+
+  /** Fetches `url`, validating every redirect hop against `hosts` and https (never leaves the pinned hosts). */
+  private async fetchPinned(url: string, headers: Record<string, string>, hosts: string[]): Promise<Response> {
+    let cur = this.pinnedUrl(url, hosts);
+    for (let hops = 0; hops <= 5; hops++) {
+      const res = await this.fetch(cur, { headers, redirect: "manual" });
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const loc = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!loc) throw new Error(`redirect (${res.status}) without location`);
+        if (hops === 5) throw new Error("too many redirects");
+        let next: string;
+        try {
+          next = new URL(loc, cur).href;
+        } catch {
+          throw new Error("release asset has an invalid redirect URL");
+        }
+        cur = this.pinnedUrl(next, hosts);
+        continue;
+      }
+      return res;
+    }
+    throw new Error("too many redirects");
   }
 
   get installing() {
@@ -274,7 +301,18 @@ export class Updater {
     const base: UpdateInfo = {
       current: this.version, latest: null, available: false, kind: this.install.kind, canInstall: false, checkedAt: Date.now(),
     };
-    const res = await this.fetch(this.api, { headers: { accept: "application/vnd.github+json", "user-agent": `codeviewer/${this.version}` } });
+    const apiHost = (() => {
+      try {
+        return new URL(this.api).hostname;
+      } catch {
+        return "";
+      }
+    })();
+    const res = await this.fetchPinned(
+      this.api,
+      { accept: "application/vnd.github+json", "user-agent": `codeviewer/${this.version}` },
+      apiHost ? [...new Set([apiHost, ...this.assetHosts])] : this.assetHosts,
+    );
     if (!res.ok) throw new Error(`update check failed: GitHub answered ${res.status}`);
     // Capped like every other download: res.json() would buffer whatever the server sends.
     const rel = JSON.parse(new TextDecoder().decode(await readCapped(res, MAX_API_BYTES, "the release description"))) as { tag_name?: string; html_url?: string; body?: string; draft?: boolean; prerelease?: boolean; assets?: { name: string; browser_download_url: string }[] };
@@ -286,9 +324,26 @@ export class Updater {
       this.cached = { info: base, release: null };
       return base;
     }
+    const fallbackUrl = `https://github.com/${REPO}/releases`;
+    let releaseUrl = fallbackUrl;
+    if (typeof rel.html_url === "string") {
+      try {
+        const u = new URL(rel.html_url);
+        if (
+          u.protocol === "https:" &&
+          !u.port &&
+          !u.username &&
+          !u.password &&
+          u.hostname === "github.com" &&
+          (u.pathname === `/${REPO}/releases` || u.pathname.startsWith(`/${REPO}/releases/`))
+        ) {
+          releaseUrl = u.href;
+        }
+      } catch {}
+    }
     const release: Release = {
       version,
-      url: rel.html_url ?? `https://github.com/${REPO}/releases`,
+      url: releaseUrl,
       notes: (rel.body ?? "").replaceAll(RELEASE_FOOTER, "").trim().slice(0, 4000),
       assets: Object.fromEntries((rel.assets ?? []).map((a) => [a.name, a.browser_download_url])),
     };
@@ -323,7 +378,7 @@ export class Updater {
   }
 
   private async get(url: string): Promise<Uint8Array> {
-    const res = await this.fetch(this.assetUrl(url), { headers: { "user-agent": `codeviewer/${this.version}` } });
+    const res = await this.fetchPinned(url, { "user-agent": `codeviewer/${this.version}` }, this.assetHosts);
     // The asset's own file name, not the URL the API answered with (shown in the update dialog).
     if (!res.ok) throw new Error(`download failed (${res.status}): ${assetName(url)}`);
     if (Number(res.headers.get("content-length")) > MAX_SUMS_BYTES) throw new Error("checksum file is too large");
@@ -396,7 +451,7 @@ export class Updater {
 
   /** Streams a download to disk, hashing as it goes. Returns the hex SHA-256. */
   private async download(url: string, dest: string, pct: (n: number) => void): Promise<string> {
-    const res = await this.fetch(this.assetUrl(url), { headers: { "user-agent": `codeviewer/${this.version}` } });
+    const res = await this.fetchPinned(url, { "user-agent": `codeviewer/${this.version}` }, this.assetHosts);
     if (!res.ok || !res.body) throw new Error(`download failed (${res.status})`);
     const total = Number(res.headers.get("content-length")) || 0;
     if (total > MAX_ASSET_BYTES) throw new Error("release asset is too large");

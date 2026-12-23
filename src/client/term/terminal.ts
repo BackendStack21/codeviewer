@@ -261,7 +261,7 @@ export class Terminal {
   private prefix = "";
   private inter = "";
   private osc = "";
-  private decoder = new TextDecoder("utf-8");
+  private decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
   constructor(
     cols: number,
@@ -1029,7 +1029,7 @@ export class Terminal {
     this.alt = false;
     this.primary = null;
     this.savedPrimaryCursor = null;
-    this.decoder = new TextDecoder("utf-8");
+    this.decoder = new TextDecoder("utf-8", { ignoreBOM: true });
     this.links = [""];
     this.linkIds.clear();
     this.linkId = 0;
@@ -1267,7 +1267,7 @@ export class Terminal {
       this.modes.cursorBlink = n === 0 || n % 2 === 1;
       return;
     }
-    if (inter === "!" && f === "p") {
+    if (inter === "!" && f === "p" && !pre) {
       // DECSTR soft reset
       const keep = { ...this.modes };
       this.resetModes();

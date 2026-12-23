@@ -28,9 +28,10 @@ export function lineSpan(sel: SelRange | null, activeLine: number): Span | null 
  * what follows it.
  */
 export function unsafePath(path: string): boolean {
-  // Also command substitution (`…` and $(…)): pasted at a shell prompt and run, `x$(rm …).md:3`
-  // would execute it. A plain `$` stays allowed (`$param.tsx` route files expand to nothing).
-  return /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069`]|\$\(/.test(path);
+  // Also command/process substitution (`…`, $(…), <(…), >(…), =(…)) and Unicode tag chars:
+  // pasted at a shell prompt and run, `x$(rm …).md:3` or `x<(id).ts` would execute it.
+  // A plain `$` stays allowed (`$param.tsx` route files expand to nothing).
+  return /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u{E0000}-\u{E007F}`]|[$<>=]\(/u.test(path);
 }
 
 export function reference(path: string, span: Span | null): string {

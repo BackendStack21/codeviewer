@@ -1,6 +1,7 @@
 import { Terminal, WIDE } from "./terminal.ts";
 import { Renderer, type Theme, type Point } from "./renderer.ts";
 import { parseTarget } from "../reference.ts";
+import { showHidden } from "../util.ts";
 
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -63,9 +64,10 @@ const KEYS: Record<string, [string, string?]> = {
  * "Link target:" when the visible text itself looks like a URL or host of a different site.
  */
 export function linkTitle(text: string, uri: string): string {
+  const safeUri = showHidden(uri);
   const label = text.trim();
   const looksLikeUrl = label.includes("://") || /^www\./i.test(label);
-  if (!looksLikeUrl) return uri;
+  if (!looksLikeUrl) return safeUri;
   const host = (s: string) => {
     try {
       return new URL(s.includes("://") ? s : `https://${s}`).host.toLowerCase();
@@ -75,7 +77,7 @@ export function linkTitle(text: string, uri: string): string {
   };
   const a = host(label);
   const b = host(uri);
-  return a !== null && a === b ? uri : `Link target: ${uri}`;
+  return a !== null && a === b ? safeUri : `Link target: ${safeUri}`;
 }
 
 /**
@@ -344,9 +346,10 @@ export class TerminalView {
 
   paste(text: string) {
     text = text.replace(/\r?\n/g, "\r");
-    // Inside a bracketed paste nothing may look like a control sequence: removing just the
-    // end marker can be defeated by nesting it ("\x1b[20\x1b[201~1~"), so drop every ESC/C1.
-    if (this.term.modes.bracketedPaste) text = `\x1b[200~${text.replace(/[\x1b\x80-\x9f]/g, "")}\x1b[201~`;
+    // Inside a bracketed paste nothing may look like a control sequence or tty signal byte (^C/^D/^Z/^\):
+    // removing just the end marker can be defeated by nesting it ("\x1b[20\x1b[201~1~"), so drop all
+    // C0 controls (except \t and \r), ESC, DEL and C1.
+    if (this.term.modes.bracketedPaste) text = `\x1b[200~${text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "")}\x1b[201~`;
     this.typed(text);
   }
 

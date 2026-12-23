@@ -49,6 +49,7 @@ bun run build:local               # binaries + the app for this machine (needs X
 | `src/client/unreviewed.ts` | The two unreviewed-file commands and `runUnreviewed`, which announces through the live region; `app.ts` is glue |
 | `src/client/symbols.ts`, `reference.ts` | Go to Symbol patterns per language (pure); `path:line` references and their parsing |
 | `src/client/checkpoint.ts`, `src/client/checkpointctl.ts` | Changes since a checkpoint: pure `takeCheckpoint`/`sinceCheckpoint` math, and the controller behind the three Changes checkpoint commands (`app.ts` is glue); client-only, in memory |
+| `src/client/reviewnotes.ts`, `src/client/reviewnotesctl.ts` | In-memory review notes for agent workflows: pure `ReviewNotes` store and prompt formatters (clipboard + terminal-safe paste), plus the composer dialog and palette/status-bar controller (`app.ts` is glue) |
 | `src/client/risk.ts` | Risk flags for Changes rows (pure): `riskFlags`, `riskLabel`; hints, never a safety verdict |
 | `src/client/styles.css` | All styling; colour tokens at the top, dark and light |
 | `test/helpers/fakedom.ts`, `selfake.ts` | Minimal fake DOM for client tests (see limits below) |

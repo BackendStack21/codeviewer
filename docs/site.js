@@ -17,7 +17,7 @@
   }
   for (const t of tabs) t.addEventListener("click", () => showTab(t.dataset.tab));
 
-  const COPY_ICON = document.querySelector(".copy svg") ? document.querySelector(".copy svg").outerHTML : "";
+  const COPY_ICON_EL = document.querySelector(".copy svg");
 
   // ── which build is this visitor's ──
   const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
@@ -32,13 +32,45 @@
   const fmtSize = (n) => (n >= 1024 * 1024 ? `${Math.round(n / 1024 / 1024)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
   const fmtDate = (iso) => new Date(iso).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 
+  const SAFE_NAME = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
+  const SAFE_TAG = /^v?\d+\.\d+\.\d+(?:[+-][A-Za-z0-9.-]+)?$/;
+  const SAFE_DL_PATH = new RegExp(`^/${repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/releases/download/[A-Za-z0-9][A-Za-z0-9._+-]*/[A-Za-z0-9][A-Za-z0-9._+-]*$`);
+
+  function safeDownloadUrl(raw, name) {
+    try {
+      const u = new URL(raw);
+      return u.protocol === "https:" &&
+        !u.port &&
+        !u.username &&
+        !u.password &&
+        !u.search &&
+        !u.hash &&
+        u.hostname === "github.com" &&
+        !u.pathname.includes("..") &&
+        SAFE_DL_PATH.test(u.pathname) &&
+        u.pathname.endsWith(`/${name}`)
+        ? u.href
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   function parse(rel) {
     const assets = {};
+    const names = new Set();
     for (const a of rel.assets || []) {
+      if (typeof a.name !== "string" || a.name.includes("..") || !SAFE_NAME.test(a.name)) continue;
+      const url = safeDownloadUrl(a.browser_download_url, a.name);
+      if (!url) continue;
+      names.add(a.name);
       const p = platforms.find((x) => a.name.endsWith(x.suffix) && !assets[x.id]);
-      if (p) assets[p.id] = { name: a.name, url: a.browser_download_url, size: a.size, sha256: (a.digest || "").replace(/^sha256:/, "") };
+      const rawSha = (a.digest || "").replace(/^sha256:/, "");
+      const sha256 = /^[0-9a-f]{64}$/i.test(rawSha) ? rawSha.toLowerCase() : "";
+      if (p) assets[p.id] = { name: a.name, url, size: a.size, sha256 };
     }
-    return { tag: rel.tag_name, published: rel.published_at, assets, names: new Set((rel.assets || []).map((a) => a.name)) };
+    const tag = typeof rel.tag_name === "string" && !rel.tag_name.includes("..") && SAFE_TAG.test(rel.tag_name) ? rel.tag_name : "";
+    return { tag, published: rel.published_at, assets, names };
   }
 
   async function load() {
@@ -72,11 +104,14 @@
         b.type = "button";
         b.title = "Copy SHA-256";
         b.dataset.copy = a.sha256;
-        b.innerHTML = `<code>${a.sha256.slice(0, 16)}…${a.sha256.slice(-8)}</code>${COPY_ICON}`;
+        const code = document.createElement("code");
+        code.textContent = `${a.sha256.slice(0, 16)}…${a.sha256.slice(-8)}`;
+        b.append(code);
+        if (COPY_ICON_EL) b.append(COPY_ICON_EL.cloneNode(true));
         hash.replaceWith(b);
       }
     }
-    document.getElementById("release-line").textContent = `Latest: ${r.tag}, released ${fmtDate(r.published)}.`;
+    if (r.tag) document.getElementById("release-line").textContent = `Latest: ${r.tag}, released ${fmtDate(r.published)}.`;
     // Inline names, then command templates
     for (const el of document.querySelectorAll("[data-name]")) {
       const a = r.assets[el.dataset.name];
@@ -87,7 +122,7 @@
       const text = box.dataset.template
         .replace(/\{url:([\w-]+)\}/g, (_, id) => (r.assets[id] ? r.assets[id].url : ((missing = true), "")))
         .replace(/\{name:([\w-]+)\}/g, (_, id) => (r.assets[id] ? r.assets[id].name : ((missing = true), "")))
-        .replace(/\{tag\}/g, r.tag);
+        .replace(/\{tag\}/g, () => (r.tag ? r.tag : ((missing = true), "")));
       if (missing) continue;
       const lines = text.split("\n");
       const codeEl = box.querySelector("code");

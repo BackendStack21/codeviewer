@@ -30,6 +30,7 @@ export class Help {
         row(key("⌃⇧-", "Ctrl+Shift+-"), "Go forward again"),
         row(key("⌘⇧O", "Ctrl+Shift+O"), "Go to symbol (functions, classes, headings); or type @ in Go to file"),
         row(key("⌥⌘C", "Ctrl+Alt+C"), "Copy a path:line reference to the selected lines (palette: with code, or into the terminal)"),
+        row(key("⌥⌘M", "Ctrl+Alt+M"), "Add or edit a review note on the current line (palette: show, copy or send notes to terminal)"),
         row(key("⌘⇧F", "Ctrl+Shift+F"), "Search in files"),
         row(key("F4 · ⇧F4", "F4 · Shift+F4"), "Next / previous search result"),
         row(key("⌘= ⌘- ⌘0", "Ctrl+= Ctrl+- Ctrl+0"), "Font size (code, terminal and chrome)"),

@@ -254,8 +254,8 @@ test("a linked worktree does not report the main worktree's merge, and a nested 
     const gitDir = sh(["rev-parse", "--absolute-git-dir"]).trim();
     await writeFile(path.join(gitDir, "MERGE_HEAD"), sh(["rev-parse", "HEAD"]));
     try {
-      expect((await git()).status().then((s) => s.state)).resolves.toBe("merging");
-      expect((await git(wt)).status().then((s) => s.state)).resolves.toBe(null);
+      await expect((await git()).status().then((s) => s.state)).resolves.toBe("merging");
+      await expect((await git(wt)).status().then((s) => s.state)).resolves.toBe(null);
     } finally {
       await rm(path.join(gitDir, "MERGE_HEAD"), { force: true });
     }

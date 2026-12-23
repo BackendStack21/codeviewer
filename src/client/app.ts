@@ -18,7 +18,8 @@ import { SearchView } from "./search.ts";
 import { ChangesView } from "./changes.ts";
 import type { ChangeFile } from "./api.ts";
 import { Navigation, routeNavZoomKey } from "./navigation.ts";
-import { helpKey, normSideView, referenceKey, searchKey, symbolKey, unreviewedKey, type SideView } from "./keys.ts";
+import { helpKey, normSideView, noteKey, referenceKey, searchKey, symbolKey, unreviewedKey, type SideView } from "./keys.ts";
+import { REVIEW_NOTE_COMMANDS, ReviewNotesController } from "./reviewnotesctl.ts";
 import { liveAnnouncer, runUnreviewed, UNREVIEWED_COMMANDS } from "./unreviewed.ts";
 import { reference, referenceWithCode, unsafePath } from "./reference.ts";
 import { headingText, type Sym } from "./symbols.ts";
@@ -119,6 +120,27 @@ class App {
     reveal: (l) => this.editor.active?.code?.revealLine(l),
     announce: (m) => (this.live.textContent = m),
     toast: (m) => this.notify(m),
+  });
+  private reviewNotes = new ReviewNotesController({
+    target: () => this.editor.noteTarget(),
+    jump: (p, line) => void this.jump(p, { pin: true, line }),
+    pick: (items, title, empty) => this.palette.pick(items, title, empty),
+    copy: (text) => navigator.clipboard.writeText(text),
+    terminal: () => {
+      const term = this.terms.active;
+      if (!term || this.terms.activeExited) return null;
+      if (!this.L.panel) this.togglePanel(true);
+      return {
+        paste: (text) => term.view.paste(text),
+        focus: () => this.terms.focus(),
+        bracketedPaste: term.view.term.modes.bracketedPaste,
+      };
+    },
+    notify: (m) => this.notify(m),
+    onChange: () => {
+      this.editor.refreshNoteLines();
+      this.renderStatus(this.lastStatus);
+    },
   });
   private killArmed = 0;
   private help = new Help();
@@ -278,6 +300,7 @@ class App {
       h("p", { class: "welcome-hint" }, "Tip: run ", h("code", null, "codeviewer open <file>:<line>"), " in the terminal, or ", h("kbd", null, IS_MAC ? "⌘" : "Ctrl"), "-click a path."),
     );
     this.editor = new Editor(welcome);
+    this.editor.noteLinesFor = (p) => this.reviewNotes.store.noteLines(p);
     this.editor.fontSize = L.codeSize;
     this.editor.onActive = (t) => {
       this.tree.setActive(t?.path ?? null);
@@ -342,7 +365,7 @@ class App {
         this.notify(`Codeviewer ${u.latest} is available: click "Update" in the status bar`);
       }
     });
-    document.body.replaceChildren(titlebar, this.workbench, statusbar, this.palette.el, this.updates.el, this.help.el, this.toast, this.live);
+    document.body.replaceChildren(titlebar, this.workbench, statusbar, this.palette.el, this.updates.el, this.help.el, this.reviewNotes.el, this.toast, this.live);
     // Closing the window takes every terminal down: ask first while a program is running in one.
     window.addEventListener("beforeunload", (e) => {
       if (!this.terms.busy) return;
@@ -431,6 +454,7 @@ class App {
       c("file.reference", "Copy Reference (path:line)", () => this.copyReference(false), key("⌥⌘C", "Ctrl+Alt+C")),
       c("file.referenceCode", "Copy Reference with Code", () => this.copyReference(true)),
       c("term.reference", "Insert Reference in Terminal", () => this.referenceToTerminal()),
+      ...REVIEW_NOTE_COMMANDS.map((n) => c(n.id, n.title, () => this.reviewNotes.run(n.id), "keys" in n ? n.keys : undefined)),
       c("file.reveal", "Reveal Active File in Explorer", () => this.editor.active && void this.tree.reveal(this.editor.active.path)),
       c("file.copyPath", "Copy Path of Active File", () => this.copyPath(false)),
       c("file.copyAbs", "Copy Absolute Path of Active File", () => this.copyPath(true)),
@@ -810,6 +834,20 @@ class App {
       if (s.kind === "text") right.push(item(s.encoding ?? "UTF-8"));
       if (s.lang) right.push(item(s.lang));
     }
+    const noteCount = this.reviewNotes.count;
+    if (noteCount > 0) {
+      right.push(
+        h(
+          "button",
+          {
+            class: "st-item st-notes",
+            title: `${noteCount} in-memory review ${noteCount === 1 ? "note" : "notes"} · click to view (palette: "Review: Send Notes to Terminal")`,
+            onclick: () => this.reviewNotes.show(),
+          },
+          `${noteCount} ${noteCount === 1 ? "note" : "notes"}`,
+        ),
+      );
+    }
     const u = this.updates.info;
     if (u?.available) {
       const b = h("button", { class: "st-item st-update", title: `Codeviewer ${u.latest} is available (you have ${u.current})`, onclick: () => this.updates.open() });
@@ -826,7 +864,15 @@ class App {
     window.addEventListener(
       "keydown",
       (e) => {
-        if (isContextMenuOpen()) return; // its own listener takes the key
+        if (isContextMenuOpen() || this.reviewNotes.isOpen || this.updates.isOpen) return; // modal / menu handles its own keys
+        if (this.help.isOpen) {
+          if (e.key === "Escape" || helpKey(e, { isMac: IS_MAC })) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.help.close();
+          }
+          return;
+        }
         const mod = IS_MAC ? e.metaKey : e.ctrlKey;
         const k = e.key.toLowerCase();
         const inTerm = (e.target as HTMLElement).classList?.contains("term-input");
@@ -847,6 +893,13 @@ class App {
         } else if (mod && e.shiftKey && k === "g") this.showChanges();
         else if (symbolKey(e, { isMac: IS_MAC }) && appKey) this.palette.open("@");
         else if (referenceKey(e, { isMac: IS_MAC }) && !inTerm) this.copyReference(false);
+        else if (noteKey(e, { isMac: IS_MAC }) && !inTerm) {
+          if (!this.updates.isOpen) {
+            if (this.palette.isOpen) this.palette.close();
+            if (this.help.isOpen) this.help.close();
+            this.reviewNotes.addOrEdit();
+          }
+        }
         else if (e.altKey && e.key === "F5" && !inTerm) this.editor.nextChange(e.shiftKey ? -1 : 1);
         else if (unreviewedKey(e, { inTerm: !!inTerm }) !== null) this.stepUnreviewed(unreviewedKey(e, { inTerm: !!inTerm })!);
         else if (mod && e.shiftKey && k === "p") this.palette.open(">");
@@ -878,7 +931,6 @@ class App {
         else if (e.ctrlKey && e.key === "Tab" && !inTerm) this.editor.cycle(e.shiftKey ? -1 : 1);
         else if (mod && k === "j" && appKey) this.togglePanel();
         else if (helpKey(e, { isMac: IS_MAC }) && appKey) this.help.open();
-        else if (e.key === "Escape" && this.help.isOpen) this.help.close();
         else if (e.key === "Escape" && this.palette.isOpen) this.palette.close();
         else handled = false;
         if (handled) {
