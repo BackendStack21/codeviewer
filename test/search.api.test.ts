@@ -38,7 +38,8 @@ describe("GET /api/search NDJSON (AC-5)", () => {
     expect(r.events.filter((e) => e.t === "done").length).toBe(1);
     const fl = files(r.events);
     const byPath = new Map(fl.map((f) => [f.path, f]));
-    expect(byPath.get("a.txt")?.matches).toEqual([{ line: 1, col: 4, len: 6, preview: "one needle here", pcol: 4 }]);
+    // a.txt and a-hardlink.txt share dev:ino, so whichever readdir returns first is the one scanned.
+    expect((byPath.get("a.txt") ?? byPath.get("a-hardlink.txt"))?.matches).toEqual([{ line: 1, col: 4, len: 6, preview: "one needle here", pcol: 4 }]);
     const b = byPath.get("sub/b.txt")!;
     expect(b.matches.map((m) => m.line)).toEqual([1, 3]);
     const d = done(r.events)!;
